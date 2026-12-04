@@ -42,12 +42,12 @@ DEVICE_MODEL = os.getenv("DEVICE_MODEL", "").strip() or (
 )
 LANGUAGE = os.getenv("LANGUAGE", "en").strip() or "en"
 REFERRER_URL = os.getenv("REFERRER_URL", "").strip()
-# Match the exact authentication profile used by the TalkinChat 6.1.2 bot
-# that successfully connects: AUTH_OS="android-test".
-AUTH_OS = os.getenv("AUTH_OS", "android-test").strip() or "android-test"
+# Match the authentication OS field used by the known-working TalkinChat client:
+# field 8 is "android@" + REFERRER_URL (not the unrelated "android-test" value).
+AUTH_OS = os.getenv("AUTH_OS", "android@" + REFERRER_URL).strip() or ("android@" + REFERRER_URL)
 AUTH_VER = os.getenv("AUTH_VER", "444").strip() or "444"
 AUTH_METHOD = os.getenv("AUTH_METHOD", "1").strip() or "1"
-AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
+AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "Talkinchat/1.0 (Android 12; net.chatp)").strip() or "Talkinchat/1.0 (Android 12; net.chatp)"
 # The known-working Talkin transport sends the seven metadata fields without
 # an extra trailing compatibility flag. Set WS_B_FLAG=0 or 1 only when
 # explicitly testing a server-side variant.
@@ -794,7 +794,8 @@ class TalkinAdminBot:
         self.photo_version = self.auth.get("photo_version") or os.getenv("PHOTO_VERSION", "0")
         self.roster_version = os.getenv("ROSTER_VERSION", "0")
         self.log("[AUTH] authenticated; TalkinChat 6.1.2 server port=", self.port,
-                  "profile_ver=", AUTH_VER, "device_model=", DEVICE_MODEL)
+                  "profile_ver=", AUTH_VER, "auth_os=", AUTH_OS,
+                  "device_id=", DEVICE_ID, "device_model=", DEVICE_MODEL)
 
     def ws_headers(self):
         # Match the seven-field b-header used by the known-working Talkin bot.
