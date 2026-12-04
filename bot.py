@@ -32,25 +32,28 @@ WS_HOSTS = [x.strip() for x in os.getenv("WS_HOSTS", "chatp.net").split(",") if 
 WS_PATHS = [x.strip() if x.strip().startswith("/") else "/"+x.strip() for x in os.getenv("WS_PATHS", "/server").split(",") if x.strip()] or ["/server"]
 # TalkinChat 6.1.2 connection/authentication profile.
 # Keep every value configurable so an existing deployment can override it.
-DEFAULT_PORT = os.getenv("SOCKET_PORT", "5333").strip() or "5333"
+DEFAULT_PORT = os.getenv("SOCKET_PORT", "5335").strip() or "5335"
 DEVICE_ID = os.getenv("DEVICE_ID", "chatbuz-railway").strip() or "chatbuz-railway"
 _DEVICE_MANUFACTURER = os.getenv("DEVICE_MANUFACTURER", "samsung").strip() or "samsung"
 _DEVICE_MODEL_NAME = os.getenv("DEVICE_MODEL_NAME", "SM-G998B").strip() or "SM-G998B"
 SDK = os.getenv("SDK", "35").strip() or "35"
 DEVICE_MODEL = os.getenv("DEVICE_MODEL", "").strip() or (
-    "512$" + _DEVICE_MANUFACTURER + "-" + _DEVICE_MODEL_NAME + "$" + SDK
+    "444$" + _DEVICE_MANUFACTURER + "-" + _DEVICE_MODEL_NAME + "$" + SDK
 )
 LANGUAGE = os.getenv("LANGUAGE", "en").strip() or "en"
 REFERRER_URL = os.getenv("REFERRER_URL", "").strip()
 # Match the exact authentication profile used by the TalkinChat 6.1.2 bot
 # that successfully connects: AUTH_OS="android-test".
 AUTH_OS = os.getenv("AUTH_OS", "android-test").strip() or "android-test"
-AUTH_VER = os.getenv("AUTH_VER", "512").strip() or "512"
+AUTH_VER = os.getenv("AUTH_VER", "444").strip() or "444"
 AUTH_METHOD = os.getenv("AUTH_METHOD", "1").strip() or "1"
 AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
-WS_B_FLAG = os.getenv("WS_B_FLAG", "1").strip()
-if WS_B_FLAG not in {"0", "1"}:
-    WS_B_FLAG = "1"
+# The known-working Talkin transport sends the seven metadata fields without
+# an extra trailing compatibility flag. Set WS_B_FLAG=0 or 1 only when
+# explicitly testing a server-side variant.
+WS_B_FLAG = os.getenv("WS_B_FLAG", "").strip()
+if WS_B_FLAG not in {"", "0", "1"}:
+    WS_B_FLAG = ""
 INVITE_SENDER_NAME = os.getenv("INVITE_SENDER_NAME", "السفير")
 INVITE_TEMPLATE = os.getenv("INVITE_MESSAGE_TEMPLATE", "يوجد معجب مخفي في {room}")
 # Send private invitations at a conservative pace to avoid flooding the chat service.
@@ -790,15 +793,19 @@ class TalkinAdminBot:
         self.captcha_id = self.auth.get("id") or os.getenv("CAPTCHA_ID", "0")
         self.photo_version = self.auth.get("photo_version") or os.getenv("PHOTO_VERSION", "0")
         self.roster_version = os.getenv("ROSTER_VERSION", "0")
-        self.log("[AUTH] authenticated; TalkinChat 6.1.2 server port=", self.port)
+        self.log("[AUTH] authenticated; TalkinChat 6.1.2 server port=", self.port,
+                  "profile_ver=", AUTH_VER, "device_model=", DEVICE_MODEL)
 
     def ws_headers(self):
-        # TalkinChat 6.1.2 expects the trailing compatibility flag in the
-        # base64-encoded metadata value (default @1; @0 remains configurable).
-        raw = (
-            f"{self.captcha_id}@{DEVICE_ID}@{DEVICE_MODEL}@android@"
-            f"{LANGUAGE}@{self.photo_version}@{self.roster_version}@{WS_B_FLAG}"
-        )
+        # Match the seven-field b-header used by the known-working Talkin bot.
+        # An optional eighth compatibility field is added only when explicitly configured.
+        fields = [
+            str(self.captcha_id), DEVICE_ID, DEVICE_MODEL, "android",
+            LANGUAGE, str(self.photo_version), str(self.roster_version),
+        ]
+        if WS_B_FLAG:
+            fields.append(WS_B_FLAG)
+        raw = "@".join(fields)
         return ["b: " + base64.b64encode(raw.encode("utf-8")).decode("ascii")]
 
     def join_configured_rooms(self):
@@ -2194,49 +2201,118 @@ class TalkinAdminBot:
         self._heartbeat_stop = None
         self._heartbeat_thread = None
 
+    def _bootstrap_after_connect(self):
+        """Follow the same startup handshake order as the working Talkin bot."""
+        deadline = time.time() + float(os.getenv("BOOTSTRAP_WAIT", "2"))
+        got_server_frame = False
+
+        while time.time() < deadline:
+            remaining = max(0.2, deadline - time.time())
+            old_timeout = getattr(self.ws, "timeout", 65)
+            try:
+                self.ws.sock.settimeout(min(remaining, 1.0))
+                kind, message = self.ws.recv()
+            except socket.timeout:
+                continue
+            finally:
+                try:
+                    self.ws.sock.settimeout(old_timeout)
+                except Exception:
+                    pass
+
+            if kind in ("ping", "pong"):
+                continue
+            if kind == "oversize":
+                self.log("[WS_DROP_OVERSIZE_INBOUND] dropped during bootstrap:", message)
+                continue
+            if kind == "close":
+                raise ConnectionError(f"WebSocket closed during server bootstrap: {message}")
+            if kind != "binary":
+                continue
+
+            got_server_frame = True
+            self.process(message)
+            # Match the working bot: process the first unsolicited server frame
+            # before requesting room lists.
+            self.send_query(encode_query("load_list_new"))
+            self.log("[BOOTSTRAP] first server frame processed; sent load_list_new")
+            break
+
+        if not got_server_frame:
+            self.send_query(encode_query("load_list_new"))
+            self.log("[BOOTSTRAP] no unsolicited frame; sent load_list_new")
+
+        list_deadline = time.time() + float(os.getenv("LIST_BOOTSTRAP_WAIT", "0.5"))
+        while time.time() < list_deadline:
+            remaining = min(0.8, max(0.1, list_deadline - time.time()))
+            old_timeout = getattr(self.ws, "timeout", 65)
+            try:
+                self.ws.sock.settimeout(remaining)
+                kind, message = self.ws.recv()
+            except socket.timeout:
+                continue
+            finally:
+                try:
+                    self.ws.sock.settimeout(old_timeout)
+                except Exception:
+                    pass
+
+            if kind == "binary":
+                self.process(message)
+            elif kind == "oversize":
+                self.log("[WS_DROP_OVERSIZE_INBOUND] dropped during room-list bootstrap:", message)
+            elif kind == "close":
+                raise ConnectionError(f"WebSocket closed during room-list bootstrap: {message}")
+            elif kind in ("ping", "pong"):
+                continue
+
     def run_once(self):
-        # Keep run_once on the same 6.1.2 authentication/header path as the
-        # public authenticate() and ws_headers() methods above.
+        # Keep authentication and the b-header identical to the working bot.
         self.authenticate()
         headers = self.ws_headers()
-        ports = []
-        if self.auth_server:
-            ports.append(self.auth_server)
-        elif DEFAULT_PORT:
-            ports.append(DEFAULT_PORT)
-        if not ports:
-            ports = ["5333"]
-
+        ports = [self.auth_server] if self.auth_server else ([DEFAULT_PORT] if DEFAULT_PORT else ["5333"])
         last = None
+
         for port in ports:
             self.port = port
             for host in WS_HOSTS:
                 for path in WS_PATHS:
                     try:
                         url = f"wss://{host}:{self.port}{path}"
-                        self.ws = RawWebSocket(url, headers, timeout=65, debug=False); self.ws.connect()
+                        self.ws = RawWebSocket(url, headers, timeout=65, debug=False)
+                        self.ws.connect()
                         self._start_heartbeat()
                         self.log("[WS] connected", url)
-                        try: self.send_query(encode_query("load_list_new"))
-                        except Exception: pass
+
+                        # Important: do not send load_list_new or room_join
+                        # until the initial server frame has been processed.
+                        self._bootstrap_after_connect()
                         self.join_configured_rooms()
+
                         while True:
                             try:
                                 kind, msg = self.ws.recv()
                             except socket.timeout:
-                                # Heartbeat runs independently; an idle room is not a dead session.
                                 continue
-                            if kind == "binary": self.process(msg)
-                            elif kind == "close": raise ConnectionError(f"WebSocket closed: {msg}")
-                            elif kind == "oversize": self.log("[WS] dropped oversized inbound packet", msg)
-                            elif kind == "ping": self.log("[WS] server ping answered")
-                            elif kind == "pong": self.log("[WS] heartbeat pong received")
-                    except Exception as e:
-                        last = e; self.log("[WS] connection failed", host, path, repr(e))
+                            if kind == "binary":
+                                self.process(msg)
+                            elif kind == "close":
+                                raise ConnectionError(f"WebSocket closed: {msg}")
+                            elif kind == "oversize":
+                                self.log("[WS] dropped oversized inbound packet", msg)
+                            elif kind == "ping":
+                                continue
+                            elif kind == "pong":
+                                continue
+                    except Exception as exc:
+                        last = exc
+                        self.log("[WS] connection failed", host, path, repr(exc))
                         self._stop_heartbeat()
                         try:
-                            if self.ws: self.ws.close()
-                        except Exception: pass
+                            if self.ws:
+                                self.ws.close()
+                        except Exception:
+                            pass
                         self.ws = None
         raise last or RuntimeError("No WebSocket endpoint available")
 
