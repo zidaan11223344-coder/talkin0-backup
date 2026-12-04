@@ -1,6 +1,4 @@
-# Talkin Admin Bot - standalone minimal administration bot
-# Based on the Talkin protocol implementation in the user's Kofi Bot.
-import os, json, time, uuid, base64, hashlib, socket, ssl, struct, threading, requests, re, errno, select, shutil, subprocess, tempfile
+import os, json, time, uuid, base64, hashlib, socket, ssl, struct, threading, requests, re, errno, select
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -11,7 +9,7 @@ try:
     load_dotenv(BASE / ".env", override=False)
 except Exception:
     pass
-DATA = Path(os.getenv("BOT_DATA_DIR", str(BASE / "admin_data")))
+DATA = Path(os.getenv("BOT_DATA_DIR", str(BASE / "admin_data"))).expanduser()
 if not DATA.is_absolute():
     DATA = BASE / DATA
 DATA.mkdir(parents=True, exist_ok=True)
@@ -22,25 +20,39 @@ NO_PHOTO_AUTO_BAN_FILE = DATA / "no_photo_auto_ban.json"
 NO_MEMBERSHIP_AUTO_BAN_FILE = DATA / "no_membership_auto_ban.json"
 BLACKLIST_FILE = DATA / "blacklist.json"
 ROOMS_FILE = DATA / "rooms.json"
-INVITE_SETTINGS_FILE = DATA / "invite_settings.json"
+INVITE_MESSAGE_FILE = DATA / "invite_message.json"
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO_URL = os.getenv("GITHUB_REPO_URL", "https://github.com/zidaan11223344-coder/talkin0-backup.git").strip()
+BACKUP_INTERVAL_SECONDS = max(60, int(os.getenv("BACKUP_INTERVAL_SECONDS", "300")))
 BOT_ID = (os.getenv("BOT_ID") or os.getenv("BOT_USERNAME") or "").strip()
 BOT_PWD = os.getenv("BOT_PWD") or os.getenv("BOT_PASSWORD") or ""
 BOT_MASTER = (os.getenv("BOT_MASTER") or os.getenv("MASTER_USERNAME") or "").strip()
 API_BASE_URL = os.getenv("API_BASE_URL", "https://chatp.net/api?").rstrip("?") + "?"
 WS_HOSTS = [x.strip() for x in os.getenv("WS_HOSTS", "chatp.net").split(",") if x.strip()]
 WS_PATHS = [x.strip() if x.strip().startswith("/") else "/"+x.strip() for x in os.getenv("WS_PATHS", "/server").split(",") if x.strip()] or ["/server"]
-DEFAULT_PORT = os.getenv("SOCKET_PORT", "5335").strip()
-DEVICE_ID = os.getenv("DEVICE_ID", "talkin-admin-bot")
-DEVICE_MODEL = os.getenv("DEVICE_MODEL", "444$samsung-SM-G998B$35")
-SDK = os.getenv("SDK", "35")
-LANGUAGE = os.getenv("LANGUAGE", "en")
-REFERRER_URL = os.getenv("REFERRER_URL", "")
-AUTH_VER, AUTH_METHOD = "444", "1"
+# TalkinChat 6.1.2 connection/authentication profile.
+# Keep every value configurable so an existing deployment can override it.
+DEFAULT_PORT = os.getenv("SOCKET_PORT", "5333").strip() or "5333"
+DEVICE_ID = os.getenv("DEVICE_ID", "chatbuz-railway").strip() or "chatbuz-railway"
+_DEVICE_MANUFACTURER = os.getenv("DEVICE_MANUFACTURER", "samsung").strip() or "samsung"
+_DEVICE_MODEL_NAME = os.getenv("DEVICE_MODEL_NAME", "SM-G998B").strip() or "SM-G998B"
+SDK = os.getenv("SDK", "35").strip() or "35"
+DEVICE_MODEL = os.getenv("DEVICE_MODEL", "").strip() or (
+    "512$" + _DEVICE_MANUFACTURER + "-" + _DEVICE_MODEL_NAME + "$" + SDK
+)
+LANGUAGE = os.getenv("LANGUAGE", "en").strip() or "en"
+REFERRER_URL = os.getenv("REFERRER_URL", "").strip()
+# Match the exact authentication profile used by the TalkinChat 6.1.2 bot
+# that successfully connects: AUTH_OS="android-test".
+AUTH_OS = os.getenv("AUTH_OS", "android-test").strip() or "android-test"
+AUTH_VER = os.getenv("AUTH_VER", "512").strip() or "512"
+AUTH_METHOD = os.getenv("AUTH_METHOD", "1").strip() or "1"
+AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
+WS_B_FLAG = os.getenv("WS_B_FLAG", "1").strip()
+if WS_B_FLAG not in {"0", "1"}:
+    WS_B_FLAG = "1"
 INVITE_SENDER_NAME = os.getenv("INVITE_SENDER_NAME", "السفير")
 INVITE_TEMPLATE = os.getenv("INVITE_MESSAGE_TEMPLATE", "يوجد معجب مخفي في {room}")
-GITHUB_REPO_URL = (os.getenv("GITHUB_REPO_URL") or "https://github.com/zidaan11223344-coder/talkin0-backup.git").strip()
-GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or "").strip()
-BACKUP_INTERVAL_SECONDS = max(60, int(os.getenv("BACKUP_INTERVAL_SECONDS", "300")))
 # Send private invitations at a conservative pace to avoid flooding the chat service.
 INVITE_DELAY = max(0.75, float(os.getenv("INVITE_SEND_INTERVAL_SECONDS", "1.0")))
 
@@ -100,7 +112,7 @@ def encode_auth_request(username: str, password: str, captcha_code: str = "", ca
         _field_string(5, captcha_url, True),
         _field_string(6, str(uuid.uuid4()), True),
         _field_string(7, SDK, True),
-        _field_string(8, "android@" + REFERRER_URL, True),
+        _field_string(8, AUTH_OS, True),
         _field_string(9, AUTH_VER, True),
         _field_string(10, "2", True),
         _field_string(11, DEVICE_ID, True),
@@ -416,7 +428,7 @@ class RawWebSocket:
                     shown.append(line)
             print("[RAW-WS] peer_ip=", self.peer_ip, flush=True)
             print("[RAW-WS] TLS=", self.sock.version(), "cipher=", self.sock.cipher(), flush=True)
-            print("[RAW-WS] handshake:\n" + "\\r\\n\n".join(shown) + "\\r\\n\\r\n", flush=True)
+            print("[RAW-WS] handshake:\n" + "\\r\\n\n".join(shown) + "\\r\\n\\r\\n", flush=True)
 
         self.sock.sendall(request.encode("utf-8"))
 
@@ -579,216 +591,6 @@ class RawWebSocket:
         except Exception: pass
         self.sock = None
 
-class GitHubBackup:
-    """Non-blocking Git mirror for the bot project and its admin_data directory.
-
-    Uses GITHUB_TOKEN from the host environment for HTTPS GitHub authentication.
-    The token is passed to git through a temporary process environment only.
-    """
-    EXCLUDED_DIRS = {
-        ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
-        ".talkin_backup_work", ".enzonic-trash", ".local", ".cache",
-        ".npm", ".cargo", ".rustup", ".tox", ".nox", "node_modules",
-        "site-packages", "__pypackages__",
-    }
-    EXCLUDED_FILES = {".env", ".env.local", ".env.production"}
-
-    def __init__(self, base_dir, repo_url, log):
-        self.base = Path(base_dir).resolve()
-        self.repo_url = str(repo_url or "").strip()
-        self.log = log
-        self.lock = threading.RLock()
-        self.thread = None
-        self.stop_event = threading.Event()
-        self.workdir = Path(tempfile.gettempdir()) / ("talkin0_backup_" + hashlib.sha1(str(self.base).encode()).hexdigest()[:10])
-        self.repo_dir = self.workdir / "repo"
-        self.ready = False
-        self.last_signature = None
-
-    def _git_env(self):
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        env["GCM_INTERACTIVE"] = "never"
-        # Fail promptly on stalled GitHub connections instead of leaving the
-        # background worker apparently silent for several minutes.
-        env["GIT_CONFIG_COUNT"] = "3"
-        env["GIT_CONFIG_KEY_0"] = "http.lowSpeedLimit"
-        env["GIT_CONFIG_VALUE_0"] = "1000"
-        env["GIT_CONFIG_KEY_1"] = "http.lowSpeedTime"
-        env["GIT_CONFIG_VALUE_1"] = "30"
-        env["GIT_CONFIG_KEY_2"] = "http.https://github.com/.extraheader"
-        if GITHUB_TOKEN:
-            # Fine-grained PAT: Contents read/write on the target repository.
-            # The credential is not written to the remote URL or committed files.
-            auth = base64.b64encode(("x-access-token:" + GITHUB_TOKEN).encode("utf-8")).decode("ascii")
-            env["GIT_CONFIG_VALUE_2"] = "AUTHORIZATION: basic " + auth
-        else:
-            env.pop("GIT_CONFIG_KEY_2", None)
-            env.pop("GIT_CONFIG_VALUE_2", None)
-            env["GIT_CONFIG_COUNT"] = "2"
-        return env
-
-    def _git(self, *args, check=True):
-        safe_args = ["<remote>" if str(a).startswith("https://") else str(a) for a in args]
-        self.log("[BACKUP] git:", " ".join(safe_args[:4]))
-        result = subprocess.run(["git", "-C", str(self.repo_dir), *args],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=75, env=self._git_env())
-        if check and result.returncode:
-            raise RuntimeError((result.stderr or result.stdout or "git command failed").strip()[-1200:])
-        return result
-
-    def _ignore(self, directory, names):
-        ignored = set()
-        for name in names:
-            if name in self.EXCLUDED_DIRS or name in self.EXCLUDED_FILES:
-                ignored.add(name)
-            elif name.endswith((".pyc", ".pyo", ".log", ".tmp")):
-                ignored.add(name)
-        return ignored
-
-    def _signature(self):
-        parts = []
-        for root, dirs, files in os.walk(self.base):
-            dirs[:] = sorted(d for d in dirs if d not in self.EXCLUDED_DIRS)
-            for name in sorted(files):
-                if name in self.EXCLUDED_FILES or name.endswith((".pyc", ".pyo", ".log", ".tmp")):
-                    continue
-                path = Path(root) / name
-                try:
-                    st = path.stat()
-                    parts.append((str(path.relative_to(self.base)), st.st_size, st.st_mtime_ns))
-                except OSError:
-                    continue
-        return hashlib.sha1(repr(parts).encode()).hexdigest()
-
-    def _prepare(self):
-        if not self.repo_url:
-            raise RuntimeError("رابط مستودع GitHub غير مضبوط.")
-        if not GITHUB_TOKEN:
-            raise RuntimeError("أضف متغير GITHUB_TOKEN في إعدادات الاستضافة.")
-        if shutil.which("git") is None:
-            raise RuntimeError("Git غير مثبت على الاستضافة.")
-        if not self.repo_url.startswith("https://github.com/"):
-            raise RuntimeError("استخدم رابط HTTPS لمستودع GitHub، وليس SSH.")
-        self.log("[BACKUP] preflight passed; git=", shutil.which("git"),
-                 "token_present=", bool(GITHUB_TOKEN), "repo=", self.repo_url)
-        self.workdir.mkdir(parents=True, exist_ok=True)
-        if not (self.repo_dir / ".git").exists():
-            if self.repo_dir.exists():
-                shutil.rmtree(self.repo_dir, ignore_errors=True)
-            self.log("[BACKUP] cloning repository; this may take a short while")
-            try:
-                result = subprocess.run(["git", "clone", "--progress", self.repo_url, str(self.repo_dir)],
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        text=True, timeout=75, env=self._git_env())
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("انتهت مهلة الاتصال أثناء استنساخ المستودع من GitHub (75 ثانية). تحقق من اتصال الاستضافة." )
-            if result.returncode:
-                raise RuntimeError((result.stderr or result.stdout or "git clone failed").strip()[-1200:])
-            self.log("[BACKUP] repository clone completed")
-        else:
-            self.log("[BACKUP] existing local backup repository found")
-        self._git("config", "user.name", "Talkin Backup")
-        self._git("config", "user.email", "talkin-backup@users.noreply.github.com")
-        self._git("checkout", "-B", "main", check=False)
-        self.ready = True
-
-    def _replace_snapshot(self):
-        # Merge the live project into the existing clone.  Do NOT wipe files
-        # already present in GitHub: the repository may contain permanent
-        # assets/configuration that are not part of the currently running
-        # process directory.  Existing files with the same relative path are
-        # updated; repository-only files are preserved.
-        try:
-            shutil.copytree(self.base, self.repo_dir, dirs_exist_ok=True,
-                            ignore=self._ignore, symlinks=False)
-        except shutil.Error as exc:
-            # copytree may collect hundreds/thousands of failures. Never send
-            # that entire list to the master; report a compact diagnosis.
-            failures = exc.args[0] if exc.args and isinstance(exc.args[0], list) else []
-            first_reason = failures[0][2] if failures and len(failures[0]) > 2 else str(exc)
-            raise RuntimeError(
-                f"تعذر تجهيز ملفات النسخة الاحتياطية ({len(failures)} أخطاء نسخ). "
-                f"أول خطأ: {first_reason}. تحقق من مساحة القرص واستثناء مجلدات النظام."
-            ) from None
-        # Never include local Git metadata or credentials from the source tree.
-        for name in self.EXCLUDED_FILES:
-            (self.repo_dir / name).unlink(missing_ok=True)
-
-    def sync_once(self):
-        with self.lock:
-            if not self.ready:
-                self._prepare()
-            self.log("[BACKUP] preparing project snapshot")
-            self._replace_snapshot()
-            self.log("[BACKUP] snapshot copied; staging files")
-            self._git("add", "-A", "-f")
-            status = self._git("status", "--porcelain").stdout.strip()
-            changed = bool(status)
-            if changed:
-                self._git("commit", "-m", "Talkin automatic backup")
-            # Always retry push: a previous network failure may have left a
-            # local commit waiting even when the working tree is now clean.
-            self.log("[BACKUP] uploading snapshot to GitHub")
-            push = self._git("push", "-u", "origin", "HEAD:main", check=False)
-            if push.returncode:
-                # If the repository already has a main branch, integrate it
-                # before retrying instead of silently overwriting remote data.
-                pull = self._git("pull", "--rebase", "origin", "main", check=False)
-                if pull.returncode:
-                    raise RuntimeError((push.stderr or pull.stderr or "git push failed").strip()[-1200:])
-                self._git("push", "-u", "origin", "HEAD:main")
-            self.last_signature = self._signature()
-            return changed
-
-    def start(self, on_initial_done=None):
-        with self.lock:
-            if self.thread and self.thread.is_alive():
-                return False
-            self.stop_event.clear()
-            def worker():
-                try:
-                    self.log("[BACKUP] starting first full project backup")
-                    changed = self.sync_once()
-                    self.log("[BACKUP] initial backup pushed" if changed else "[BACKUP] repository already up to date")
-                    if on_initial_done:
-                        detail = "تم تحديث المستودع بنجاح" if changed else "المستودع محدث بالفعل"
-                        try:
-                            notified = on_initial_done(True, detail)
-                            if notified is False:
-                                self.log("[BACKUP] success reply was not delivered")
-                        except Exception as callback_exc:
-                            self.log("[BACKUP] success notification failed:", repr(callback_exc))
-                except Exception as exc:
-                    error_text = str(exc).strip() or exc.__class__.__name__
-                    # Keep the chat notification short and readable; full
-                    # diagnostics remain in the hosting log.
-                    self.log("[BACKUP] initial backup failed:", repr(error_text[:1200]))
-                    if on_initial_done:
-                        try:
-                            notified = on_initial_done(False, "فشل تحديث المستودع: " + error_text[:700])
-                            if notified is False:
-                                self.log("[BACKUP] failure reply was not delivered")
-                        except Exception as callback_exc:
-                            self.log("[BACKUP] failure notification failed:", repr(callback_exc))
-                    return
-                # Continuous background sync starts only after the first
-                # master-triggered backup succeeds.
-                while not self.stop_event.wait(BACKUP_INTERVAL_SECONDS):
-                    try:
-                        signature = self._signature()
-                        if signature != self.last_signature:
-                            time.sleep(3)  # debounce active JSON writes
-                            if self.sync_once():
-                                self.log("[BACKUP] background changes synchronized")
-                    except Exception as exc:
-                        self.log("[BACKUP] background sync failed:", repr(exc))
-            self.thread = threading.Thread(target=worker, name="talkin-github-backup", daemon=True)
-            self.thread.start()
-            return True
-
-
 class TalkinAdminBot:
     def __init__(self):
         self.http = requests.Session()
@@ -816,13 +618,6 @@ class TalkinAdminBot:
             self.no_membership_auto_ban = {}
         self.blacklist = read_json(BLACKLIST_FILE, {})
         if not isinstance(self.blacklist, dict): self.blacklist = {}
-        # Invite text and target room are persisted independently of .env.
-        invite_settings = read_json(INVITE_SETTINGS_FILE, {})
-        if not isinstance(invite_settings, dict):
-            invite_settings = {}
-        self.invite_template = str(invite_settings.get("message") or INVITE_TEMPLATE)
-        self.invite_room = str(invite_settings.get("room") or "").strip()
-        self.github_backup = GitHubBackup(BASE, GITHUB_REPO_URL, self.log)
         self.pending_owner_imports = {}
         self.owner_import_timer = None
         self.pending_named_commands = {}
@@ -841,8 +636,71 @@ class TalkinAdminBot:
         # One bulk-invite worker per room.  A repeated command must not start a
         # second list collector while the first one is still sending DMs.
         self.invite_lock = threading.RLock()
+        saved_invite = read_json(INVITE_MESSAGE_FILE, None)
+        if isinstance(saved_invite, dict) and isinstance(saved_invite.get("text"), str):
+            self.invite_template = saved_invite["text"]
+            self.fixed_room_suffix = bool(saved_invite.get("fixed_room_suffix"))
+        else:
+            self.invite_template = saved_invite if isinstance(saved_invite, str) else INVITE_TEMPLATE
+            self.fixed_room_suffix = False
+        self._backup_stop = threading.Event()
+        self._backup_thread = None
+        if GITHUB_TOKEN and GITHUB_REPO_URL:
+            self._start_backup_worker()
+        else:
+            self.log("[BACKUP] disabled: set GITHUB_TOKEN and GITHUB_REPO_URL")
 
     def log(self, *a): print(time.strftime("%H:%M:%S"), *a, flush=True)
+    def _github_repo(self):
+        match = re.search(r"github\.com[:/]([^/]+/[^/.]+)(?:\.git)?/?$", GITHUB_REPO_URL)
+        return match.group(1) if match else ""
+    def backup_admin_data(self):
+        """Upload every JSON file in admin_data to the configured GitHub repository."""
+        import base64 as b64
+        repo = self._github_repo()
+        if not GITHUB_TOKEN or not repo:
+            self.log("[BACKUP] skipped: missing/invalid GitHub configuration")
+            return False
+        headers = {"Authorization": f"Bearer {GITHUB_TOKEN}",
+                   "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        api = f"https://api.github.com/repos/{repo}"
+        try:
+            info = self.http.get(api, headers=headers, timeout=20)
+            info.raise_for_status()
+            branch = os.getenv("GITHUB_BRANCH", "").strip() or info.json().get("default_branch", "main")
+            files = sorted(DATA.glob("*.json"))
+            for path in files:
+                raw = path.read_bytes()
+                url = f"{api}/contents/admin_data/{path.name}"
+                remote = self.http.get(url, headers=headers, params={"ref": branch}, timeout=20)
+                sha = None
+                if remote.status_code == 200:
+                    item = remote.json()
+                    sha = item.get("sha")
+                    if b64.b64decode(item.get("content", "").replace("\n", "")) == raw:
+                        continue
+                elif remote.status_code != 404:
+                    remote.raise_for_status()
+                body = {"message": f"Backup admin_data/{path.name}",
+                        "content": b64.b64encode(raw).decode(), "branch": branch}
+                if sha:
+                    body["sha"] = sha
+                result = self.http.put(url, headers=headers, json=body, timeout=30)
+                result.raise_for_status()
+                self.log("[BACKUP] uploaded", path.name)
+            self.log("[BACKUP] completed", "files=", len(files), "repo=", repo)
+            return True
+        except Exception as exc:
+            self.log("[BACKUP] failed:", repr(exc))
+            return False
+    def _start_backup_worker(self):
+        def worker():
+            while not self._backup_stop.is_set():
+                self.backup_admin_data()
+                if self._backup_stop.wait(BACKUP_INTERVAL_SECONDS):
+                    break
+        self._backup_thread = threading.Thread(target=worker, name="github-admin-data-backup", daemon=True)
+        self._backup_thread.start()
     def send_query(self, payload):
         if not self.ws:
             self.log("[WS] send skipped: socket is not connected")
@@ -920,18 +778,28 @@ class TalkinAdminBot:
 
     def authenticate(self):
         r = self.http.post(API_BASE_URL + "auth_new", data=encode_auth_request(BOT_ID, BOT_PWD),
-            headers={"Content-Type":"application/octet-stream", "User-Agent":"Talkinchat/1.0 (Android 12; net.chatp)"}, timeout=20)
+            headers={"Content-Type": "application/octet-stream", "User-Agent": AUTH_USER_AGENT}, timeout=20)
         r.raise_for_status(); self.auth = decode_auth_result(r.content)
         if self.auth.get("result", "").lower() not in ("ok", "success", "true", "1"):
             raise RuntimeError("Authentication rejected: " + str(self.auth.get("message") or self.auth.get("result")))
-        self.port = self.auth.get("server") if str(self.auth.get("server", "")).isdigit() else DEFAULT_PORT
+        # Match the Android client: use the server selected by auth_new first,
+        # then fall back to the 6.1.2 configured default port.
+        auth_server = str(self.auth.get("server") or "").strip()
+        self.auth_server = auth_server if auth_server.isdigit() else ""
+        self.port = self.auth_server or DEFAULT_PORT
         self.captcha_id = self.auth.get("id") or os.getenv("CAPTCHA_ID", "0")
-        self.photo_version = self.auth.get("photo_version") or "0"
-        self.log("[AUTH] authenticated; server=", self.port)
+        self.photo_version = self.auth.get("photo_version") or os.getenv("PHOTO_VERSION", "0")
+        self.roster_version = os.getenv("ROSTER_VERSION", "0")
+        self.log("[AUTH] authenticated; TalkinChat 6.1.2 server port=", self.port)
 
     def ws_headers(self):
-        raw = f"{self.captcha_id}@{DEVICE_ID}@{DEVICE_MODEL}@android@{LANGUAGE}@{self.photo_version}@{self.roster_version}"
-        return ["b: " + base64.b64encode(raw.encode()).decode()]
+        # TalkinChat 6.1.2 expects the trailing compatibility flag in the
+        # base64-encoded metadata value (default @1; @0 remains configurable).
+        raw = (
+            f"{self.captcha_id}@{DEVICE_ID}@{DEVICE_MODEL}@android@"
+            f"{LANGUAGE}@{self.photo_version}@{self.roster_version}@{WS_B_FLAG}"
+        )
+        return ["b: " + base64.b64encode(raw.encode("utf-8")).decode("ascii")]
 
     def join_configured_rooms(self):
         write_json(ROOMS_FILE, sorted(self.rooms))
@@ -1352,6 +1220,23 @@ class TalkinAdminBot:
         self.log("[COMMAND] accepted", "sender=", sender, "private=", private,
                  "room=", repr(room), "text=", msg[:120])
 
+        if low in ("نسخ احتياطي", "backup", "backup now"):
+            self.reply(room, sender, "⏳ جارٍ رفع ملفات admin_data إلى المستودع...", private)
+            ok = self.backup_admin_data()
+            self.reply(room, sender,
+                       "✅ اكتمل النسخ الاحتياطي إلى المستودع." if ok else
+                       "❌ فشل النسخ الاحتياطي؛ تحقق من سجل البوت وGITHUB_TOKEN.", private)
+            return
+        if low.startswith("invmsg@"):
+            template = msg[len("invmsg@"):].strip()
+            if not template:
+                self.reply(room, sender, "⚠️ اكتب النص بعد الأمر. سيُحفظ القالب مع {room} ويُستبدل برمز الغرفة عند الإرسال. مثال: invmsg@النص", private)
+            else:
+                self.invite_template = template + " ({room})"
+                self.fixed_room_suffix = False
+                write_json(INVITE_MESSAGE_FILE, self.invite_template)
+                self.reply(room, sender, "✅ تم حفظ نص الدعوة مع {room}. سيُستبدل المتغير برمز الغرفة ويبقى محفوظاً بعد إعادة التشغيل.", private)
+            return
         if low.startswith(("ماستر@", "ماستر @")):
             name = msg.split("@", 1)[1].strip().split()[0] if "@" in msg else ""
             if not name:
@@ -1362,27 +1247,6 @@ class TalkinAdminBot:
                 self.reply(room, sender, f"✅ تمت إضافة @{name} كـماستر متحكم بالبوت.", private)
             else:
                 self.reply(room, sender, "❌ تعذرت إضافة الماستر.", private)
-            return
-
-        if low in ("نسخ احتياطي", "نسخ_احتياطي", "backup"):
-            if not GITHUB_REPO_URL:
-                self.reply(room, sender,
-                           "⚠️ لم يتم ضبط رابط المستودع. أضف GITHUB_REPO_URL إلى .env ثم أعد تشغيل البوت.",
-                           private)
-                return
-            started = self.github_backup.start(
-                lambda ok, detail: self.reply(room, sender,
-                    ("✅ " if ok else "❌ ") + detail +
-                    ("\n🔄 المزامنة التلقائية مستمرة كل " + str(BACKUP_INTERVAL_SECONDS // 60) + " دقيقة." if ok else
-                     "\nراجع سجل الاستضافة عند [BACKUP] لمعرفة السبب، وتأكد من GITHUB_TOKEN وصلاحية Contents: Read and write."),
-                    private)
-            )
-            if started:
-                self.reply(room, sender,
-                           "⏳ بدأ النسخ الاحتياطي الكامل في الخلفية. لن يتوقف البوت عن استقبال الأوامر، وستبدأ المزامنة المستمرة بعد نجاح أول رفع.",
-                           private)
-            else:
-                self.reply(room, sender, "⏳ النسخ الاحتياطي والمزامنة يعملان بالفعل بالخلفية.", private)
             return
 
         if low in ("اختبار الرد", "تجربة الرد", "فحص الرد", "ping"):
@@ -1583,52 +1447,11 @@ class TalkinAdminBot:
                 self.reply(room, sender, f"❌ تعذر إرسال طلب دخول الغرفة {target}: {exc}", private)
             return
 
-        # Persistent invitation customization. These settings override the
-        # .env invitation template and survive every restart.
-        if low.startswith("imvmsg@"):
-            new_message = msg.split("@", 1)[1].strip()
-            if not new_message:
-                self.reply(room, sender, "⚠️ اكتب نص الدعوة بعد imvmsg@.", private)
-                return
-            # Keep the room placeholder fixed even when the master types only
-            # the invitation sentence after invmsg@.
-            if "{room}" not in new_message:
-                new_message = new_message.rstrip() + " {room}"
-            self.invite_template = new_message
-            write_json(INVITE_SETTINGS_FILE, {
-                "message": self.invite_template,
-                "room": self.invite_room,
-            })
-            self.reply(room, sender,
-                       "✅ تم حفظ رسالة الدعوة الجديدة بشكل دائم. ستبقى بعد إعادة تشغيل البوت، ولن يعود إلى نص المتغيرات في .env.",
-                       private)
-            self.log("[INV] custom invitation message saved")
-            return
-
-        if low.startswith("imvroom@"):
-            target_room = msg.split("@", 1)[1].strip()
-            if not target_room:
-                self.reply(room, sender, "⚠️ اكتب اسم الغرفة بعد imvroom@.", private)
-                return
-            self.invite_room = target_room
-            write_json(INVITE_SETTINGS_FILE, {
-                "message": self.invite_template,
-                "room": self.invite_room,
-            })
-            self.reply(room, sender,
-                       f"✅ تم حفظ غرفة الدعوات: {target_room}\n📨 أمر (دعوات) سينفذ الدعوات في هذه الغرفة حتى بعد إعادة التشغيل. تأكد أن البوت موجود فيها.",
-                       private)
-            self.log("[INV] invitation room saved:", target_room)
-            return
-
         if low in ("دعوات", "دعوة", "inv", "invite"):
-            target_room = self.invite_room or ("" if private else str(room or "").strip())
-            if not target_room:
-                self.reply(room, sender,
-                           "⚠️ حدّد غرفة الدعوات أولاً بالأمر: imvroom@اسم الغرفة",
-                           private)
+            if private or not room:
+                self.reply(room, sender, "⚠️ نفّذ أمر دعوات داخل الغرفة المطلوبة.", private)
                 return
-            self.start_invites(target_room)
+            self.start_invites(room)
             return
 
         if low in ("اوامر", "الأوامر", "مساعدة", "help", "commands"):
@@ -1649,10 +1472,9 @@ class TalkinAdminBot:
                          "🛡️ a@اسم — رفع إشراف\n"
                          "👤 m@اسم — إرجاع إلى عضو\n"
                          "🏠 دخول اسم_الغرفة — إدخال البوت إلى غرفة\n"
-                         "✉️ imvmsg@نص الدعوة — تغيير نص الدعوة وحفظه دائماً\n"
-                         "🏠 imvroom@اسم الغرفة — تحديد غرفة الدعوات وحفظها\n"
-                         "📨 دعوات — تنفيذ الدعوات في الغرفة المحددة\n"
-                         "💾 نسخ احتياطي — رفع ملفات البوت وadmin_data ثم تشغيل المزامنة التلقائية")
+                         "📨 دعوات — تنفيذ الدعوات داخل الغرفة\n"
+                         "✉️ invmsg@النص — تغيير نص الدعوة (متاح {room} و{username} و{sender})\n"
+                         "💾 نسخ احتياطي — رفع ملفات admin_data للمستودع")
             self.reply(room, sender, help_text, private)
             return
 
@@ -1661,7 +1483,7 @@ class TalkinAdminBot:
         # never trigger an unsolicited reply.
         if self._looks_like_admin_input(msg) or low.startswith((
             "قائمة", "owners", "blacklist", "دعوة", "دعوات", "دخول", "ادخل",
-            "اوامر", "الأوامر", "مساعدة", "help", "اختبار", "تجربة"
+            "اوامر", "الأوامر", "مساعدة", "help", "اختبار", "تجربة", "invmsg@"
         )):
             self.reply(room, sender,
                        "🤔 لم أتعرف على صيغة الأمر. اكتب (اوامر) لعرض الأوامر الصحيحة.",
@@ -1694,8 +1516,7 @@ class TalkinAdminBot:
                     "تحميل الاونرات", "تحميل الأونرات", "قائمة الاونرات", "قائمة الأونرات", "دعوات",
                     "حظر بدون صورة", "تفعيل حظر بدون صورة", "حظر الحسابات بدون صورة",
                     "ايقاف حظر بدون صورة", "إيقاف حظر بدون صورة", "تعطيل حظر بدون صورة",
-                    "ap@on", "ايقافap@off", "إيقافap@off", "ap@off", "as@on", "as@off",
-                    "imvmsg@", "imvroom@", "نسخ احتياطي", "نسخ_احتياطي", "backup")
+                    "ap@on", "ايقافap@off", "إيقافap@off", "ap@off", "as@on", "as@off")
         return low.startswith(prefixes)
 
     def reply(self, room, sender, text, private):
@@ -1747,9 +1568,12 @@ class TalkinAdminBot:
         if not username or not room or norm(username) == norm(BOT_ID):
             return False
         text = self.invite_template
+        if self.fixed_room_suffix:
+            text = text.rstrip() + f" ({room})"
+            return self.send_private_text(username, text)
         if "{room}" not in text:
             text = text.rstrip() + " {room}"
-        text = text.format(sender=INVITE_SENDER_NAME, room=room, username=username)
+        text = text.format_map(defaultdict(str, sender=INVITE_SENDER_NAME, room=room, username=username))
         return self.send_private_text(username, text)
 
     def start_invites(self, room):
@@ -2314,11 +2138,14 @@ class TalkinAdminBot:
             except Exception as exc:
                 self.log("[NO-PHOTO] ban failed:", repr(exc))
         elif typ == "user_joined" and username and norm(username) in self.manual_owners:
-            try:
-                self.change_role(room, username, "owner")
-                self.log("[AUTO-OWNER] promotion requested", username, room)
-            except Exception as exc:
-                self.log("[AUTO-OWNER] failed:", repr(exc))
+            if str(ev.get(24, "0")) != "0":
+                self.log("[AUTO-OWNER] skipped reconnect event", username, room)
+            else:
+                try:
+                    self.change_role(room, username, "owner")
+                    self.log("[AUTO-OWNER] promotion requested", username, room)
+                except Exception as exc:
+                    self.log("[AUTO-OWNER] failed:", repr(exc))
         elif typ == "role_changed" and username and norm(username) in self.blacklist:
             role = str(ev.get(31, ev.get("31", "")) or ev.get("role", "") or "").strip().lower()
             if role not in ("outcast", "banned", "ban"):
@@ -2368,44 +2195,49 @@ class TalkinAdminBot:
         self._heartbeat_thread = None
 
     def run_once(self):
-        r = self.http.post(API_BASE_URL + "auth_new", data=encode_auth_request(BOT_ID, BOT_PWD),
-            headers={"Content-Type":"application/octet-stream", "User-Agent":"Talkinchat/1.0 (Android 12; net.chatp)"}, timeout=20)
-        r.raise_for_status(); self.auth = decode_auth_result(r.content)
-        if self.auth.get("result", "").lower() not in ("ok", "success", "true", "1"):
-            raise RuntimeError("Authentication rejected: " + str(self.auth.get("message") or self.auth.get("result")))
-        self.port = self.auth.get("server") if str(self.auth.get("server", "")).isdigit() else DEFAULT_PORT
-        self.captcha_id = self.auth.get("id") or "0"; self.photo_version = self.auth.get("photo_version") or "0"
-        raw = f"{self.captcha_id}@{DEVICE_ID}@{DEVICE_MODEL}@android@{LANGUAGE}@{self.photo_version}@0"
-        headers = ["b: " + base64.b64encode(raw.encode()).decode()]
+        # Keep run_once on the same 6.1.2 authentication/header path as the
+        # public authenticate() and ws_headers() methods above.
+        self.authenticate()
+        headers = self.ws_headers()
+        ports = []
+        if self.auth_server:
+            ports.append(self.auth_server)
+        elif DEFAULT_PORT:
+            ports.append(DEFAULT_PORT)
+        if not ports:
+            ports = ["5333"]
+
         last = None
-        for host in WS_HOSTS:
-            for path in WS_PATHS:
-                try:
-                    url = f"wss://{host}:{self.port}{path}"
-                    self.ws = RawWebSocket(url, headers, timeout=65, debug=False); self.ws.connect()
-                    self._start_heartbeat()
-                    self.log("[WS] connected", url)
-                    try: self.send_query(encode_query("load_list_new"))
-                    except Exception: pass
-                    self.join_configured_rooms()
-                    while True:
-                        try:
-                            kind, msg = self.ws.recv()
-                        except socket.timeout:
-                            # Heartbeat runs independently; an idle room is not a dead session.
-                            continue
-                        if kind == "binary": self.process(msg)
-                        elif kind == "close": raise ConnectionError(f"WebSocket closed: {msg}")
-                        elif kind == "oversize": self.log("[WS] dropped oversized inbound packet", msg)
-                        elif kind == "ping": self.log("[WS] server ping answered")
-                        elif kind == "pong": self.log("[WS] heartbeat pong received")
-                except Exception as e:
-                    last = e; self.log("[WS] connection failed", host, path, repr(e))
-                    self._stop_heartbeat()
+        for port in ports:
+            self.port = port
+            for host in WS_HOSTS:
+                for path in WS_PATHS:
                     try:
-                        if self.ws: self.ws.close()
-                    except Exception: pass
-                    self.ws = None
+                        url = f"wss://{host}:{self.port}{path}"
+                        self.ws = RawWebSocket(url, headers, timeout=65, debug=False); self.ws.connect()
+                        self._start_heartbeat()
+                        self.log("[WS] connected", url)
+                        try: self.send_query(encode_query("load_list_new"))
+                        except Exception: pass
+                        self.join_configured_rooms()
+                        while True:
+                            try:
+                                kind, msg = self.ws.recv()
+                            except socket.timeout:
+                                # Heartbeat runs independently; an idle room is not a dead session.
+                                continue
+                            if kind == "binary": self.process(msg)
+                            elif kind == "close": raise ConnectionError(f"WebSocket closed: {msg}")
+                            elif kind == "oversize": self.log("[WS] dropped oversized inbound packet", msg)
+                            elif kind == "ping": self.log("[WS] server ping answered")
+                            elif kind == "pong": self.log("[WS] heartbeat pong received")
+                    except Exception as e:
+                        last = e; self.log("[WS] connection failed", host, path, repr(e))
+                        self._stop_heartbeat()
+                        try:
+                            if self.ws: self.ws.close()
+                        except Exception: pass
+                        self.ws = None
         raise last or RuntimeError("No WebSocket endpoint available")
 
     def start(self):
