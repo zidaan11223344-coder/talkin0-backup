@@ -8,9 +8,10 @@ BOT_DATA_DIR=admin_data
 API_BASE_URL=https://chatp.net/api?
 WS_HOSTS=chatp.net
 WS_PATHS=/server
-SOCKET_PORT=5335
+SOCKET_PORT=5333
 DEVICE_ID=talkin-admin-bot
-DEVICE_MODEL=444$samsung-SM-G998B$35
+DEVICE_MODEL=515$samsung-SM-G998B$35
+WS_B_FLAG=1
 SDK=35
 LANGUAGE=en
 GROUP_TO_JOIN=اسم_الغرفة
@@ -22,6 +23,7 @@ WS_HEARTBEAT_INTERVAL=25
 WS_MAX_MESSAGE_BYTES=1008
 
 ملاحظة: متغيرات لوحة الاستضافة لها الأولوية على ملف .env لأن تحميل dotenv مضبوط على override=False.
+هوية TalkinChat 6.1.5 الافتراضية المثبتة من التطبيق هي AUTH_VER=515 وAUTH_OS=android-test، وبصمة الجهاز تبدأ بـ515$. تُحوّل البوت تلقائياً بادئتي 444$ و512$ القديمتين إلى 515$. يظل WS_B_FLAG=1 هو الافتراضي المأخوذ من ملف البوت الذي نجح بالدخول، ويمكن اختيار 0 عند الحاجة. طلب قائمة الغرف load_list_new والمنفذ الافتراضي 5333 لم يتغيرا في التطبيق الجديد.
 أوامر الحماية:
 As@on  تفعيل حظر الحسابات التي يصرّح السيرفر بأنها بلا عضوية في الغرفة الحالية.
 As@off إيقاف الحماية في الغرفة الحالية.

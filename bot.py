@@ -30,30 +30,28 @@ BOT_MASTER = (os.getenv("BOT_MASTER") or os.getenv("MASTER_USERNAME") or "").str
 API_BASE_URL = os.getenv("API_BASE_URL", "https://chatp.net/api?").rstrip("?") + "?"
 WS_HOSTS = [x.strip() for x in os.getenv("WS_HOSTS", "chatp.net").split(",") if x.strip()]
 WS_PATHS = [x.strip() if x.strip().startswith("/") else "/"+x.strip() for x in os.getenv("WS_PATHS", "/server").split(",") if x.strip()] or ["/server"]
-# TalkinChat 6.1.2 connection/authentication profile.
-# Keep every value configurable so an existing deployment can override it.
-DEFAULT_PORT = os.getenv("SOCKET_PORT", "5335").strip() or "5335"
+# TalkinChat 6.1.5 connection/authentication profile.
+# Older 444$/512$ device prefixes are upgraded to the current 515$ profile.
+DEFAULT_PORT = os.getenv("SOCKET_PORT", "5333").strip() or "5333"
 DEVICE_ID = os.getenv("DEVICE_ID", "chatbuz-railway").strip() or "chatbuz-railway"
 _DEVICE_MANUFACTURER = os.getenv("DEVICE_MANUFACTURER", "samsung").strip() or "samsung"
 _DEVICE_MODEL_NAME = os.getenv("DEVICE_MODEL_NAME", "SM-G998B").strip() or "SM-G998B"
 SDK = os.getenv("SDK", "35").strip() or "35"
 DEVICE_MODEL = os.getenv("DEVICE_MODEL", "").strip() or (
-    "444$" + _DEVICE_MANUFACTURER + "-" + _DEVICE_MODEL_NAME + "$" + SDK
+    "515$" + _DEVICE_MANUFACTURER + "-" + _DEVICE_MODEL_NAME + "$" + SDK
 )
+if DEVICE_MODEL.startswith(("444$", "512$")):
+    DEVICE_MODEL = "515$" + DEVICE_MODEL.split("$", 1)[1]
 LANGUAGE = os.getenv("LANGUAGE", "en").strip() or "en"
-REFERRER_URL = os.getenv("REFERRER_URL", "").strip()
-# Match the authentication OS field used by the known-working TalkinChat client:
-# field 8 is "android@" + REFERRER_URL (not the unrelated "android-test" value).
-AUTH_OS = os.getenv("AUTH_OS", "android@" + REFERRER_URL).strip() or ("android@" + REFERRER_URL)
-AUTH_VER = os.getenv("AUTH_VER", "444").strip() or "444"
+# Verified from the supplied 6.1.5 APK: AuthRequest fields 8 and 9.
+AUTH_OS = "android-test"
+AUTH_VER = "515"
 AUTH_METHOD = os.getenv("AUTH_METHOD", "1").strip() or "1"
-AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "Talkinchat/1.0 (Android 12; net.chatp)").strip() or "Talkinchat/1.0 (Android 12; net.chatp)"
-# The known-working Talkin transport sends the seven metadata fields without
-# an extra trailing compatibility flag. Set WS_B_FLAG=0 or 1 only when
-# explicitly testing a server-side variant.
-WS_B_FLAG = os.getenv("WS_B_FLAG", "").strip()
-if WS_B_FLAG not in {"", "0", "1"}:
-    WS_B_FLAG = ""
+AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
+# Match the default of the supplied bot that entered rooms; retain its @0 variant.
+WS_B_FLAG = os.getenv("WS_B_FLAG", "1").strip()
+if WS_B_FLAG not in {"0", "1"}:
+    WS_B_FLAG = "1"
 INVITE_SENDER_NAME = os.getenv("INVITE_SENDER_NAME", "السفير")
 INVITE_TEMPLATE = os.getenv("INVITE_MESSAGE_TEMPLATE", "يوجد معجب مخفي في {room}")
 # Send private invitations at a conservative pace to avoid flooding the chat service.
@@ -604,6 +602,7 @@ class TalkinAdminBot:
         self.photo_version = "0"
         self.roster_version = "0"
         self.rooms = set(read_json(ROOMS_FILE, []))
+        self.available_rooms = []
         first = os.getenv("GROUP_TO_JOIN", "").strip()
         self.rooms.update(x.strip() for x in os.getenv("ROOMS", "").split(",") if x.strip())
         if first: self.rooms.add(first)
@@ -709,6 +708,47 @@ class TalkinAdminBot:
             self.log("[WS] send skipped: socket is not connected")
             return False
         return self.ws.send_binary(payload) is True
+
+    @staticmethod
+    def _extract_public_room_names(room_items):
+        names = []
+
+        def add(value):
+            if not isinstance(value, str):
+                return
+            name = value.strip()
+            if not name or name.startswith(("http://", "https://")):
+                return
+            if name.casefold() not in {item.casefold() for item in names}:
+                names.append(name)
+
+        def walk(obj):
+            if isinstance(obj, dict):
+                for key in ("name", "room_name", "room", "title"):
+                    add(obj.get(key))
+                first = obj.get(1, obj.get("1"))
+                second = obj.get(2, obj.get("2"))
+                if isinstance(first, str) and first.strip() and not first.strip().startswith(("http://", "https://")):
+                    add(first)
+                else:
+                    add(second)
+                for value in obj.values():
+                    walk(value)
+            elif isinstance(obj, (list, tuple)):
+                for value in obj:
+                    walk(value)
+
+        walk(room_items)
+        return names
+
+    def _process_room_list(self, rooms):
+        if not isinstance(rooms, (list, tuple)):
+            rooms = []
+        self.available_rooms = self._extract_public_room_names(rooms)
+        self.log(
+            "[ROOM-LIST] loaded", len(self.available_rooms), "rooms from server:",
+            ", ".join(self.available_rooms[:40]),
+        )
     def send_room_text(self, room, text):
         """Send a normal Talkin room text message (same packet shape as Kofi)."""
         room_name = str(room or "").strip()
@@ -798,14 +838,12 @@ class TalkinAdminBot:
                   "device_id=", DEVICE_ID, "device_model=", DEVICE_MODEL)
 
     def ws_headers(self):
-        # Match the seven-field b-header used by the known-working Talkin bot.
-        # An optional eighth compatibility field is added only when explicitly configured.
+        # Match the supplied successful bot's default @1 header; @0 remains configurable.
         fields = [
             str(self.captcha_id), DEVICE_ID, DEVICE_MODEL, "android",
             LANGUAGE, str(self.photo_version), str(self.roster_version),
         ]
-        if WS_B_FLAG:
-            fields.append(WS_B_FLAG)
+        fields.append(WS_B_FLAG)
         raw = "@".join(fields)
         return ["b: " + base64.b64encode(raw.encode("utf-8")).decode("ascii")]
 
@@ -2014,6 +2052,17 @@ class TalkinAdminBot:
 
     def process(self, payload):
         result = decode_result_message(payload)
+        result_type = str(result.get("type") or "").strip().casefold()
+
+        if result_type in {"update", "force_update", "client_update"}:
+            self.log(
+                "[SERVER-UPDATE] server requested an app update;",
+                "AUTH_VER=", AUTH_VER, "AUTH_OS=", AUTH_OS,
+                f"connection_mode=@{WS_B_FLAG};",
+                "response=", str(result.get("value") or "")[:240],
+            )
+        if result_type == "public_rooms" or result.get("rooms"):
+            self._process_room_list(result.get("rooms") or [])
 
         # RoomEvent is the authoritative source whenever present. Some Talkin
         # builds attach a ChatMessage wrapper to the same ResultMessage; do not
@@ -2203,7 +2252,7 @@ class TalkinAdminBot:
         self._heartbeat_thread = None
 
     def _bootstrap_after_connect(self):
-        """Follow the same startup handshake order as the working Talkin bot."""
+        """Process the initial server frame before requesting the room list."""
         deadline = time.time() + float(os.getenv("BOOTSTRAP_WAIT", "2"))
         got_server_frame = False
 
@@ -2227,20 +2276,27 @@ class TalkinAdminBot:
                 self.log("[WS_DROP_OVERSIZE_INBOUND] dropped during bootstrap:", message)
                 continue
             if kind == "close":
+                if isinstance(message, dict) and str(message.get("reason") or "").strip().casefold() == "update":
+                    self.log(
+                        "[SERVER-UPDATE] WebSocket close reason=update during bootstrap;",
+                        "check AuthRequest/device profile and b-header mode",
+                        f"(@{WS_B_FLAG})",
+                    )
                 raise ConnectionError(f"WebSocket closed during server bootstrap: {message}")
             if kind != "binary":
                 continue
 
             got_server_frame = True
             self.process(message)
-            # Match the working bot: process the first unsolicited server frame
-            # before requesting room lists.
-            self.send_query(encode_query("load_list_new"))
-            self.log("[BOOTSTRAP] first server frame processed; sent load_list_new")
+            # Match the successful bot: request the room list after the first server frame.
+            if self.send_query(encode_query("load_list_new")) is False:
+                raise RuntimeError("WebSocket rejected the load_list_new request")
+            self.log("[BOOTSTRAP] sent load_list_new")
             break
 
         if not got_server_frame:
-            self.send_query(encode_query("load_list_new"))
+            if self.send_query(encode_query("load_list_new")) is False:
+                raise RuntimeError("WebSocket rejected the load_list_new request")
             self.log("[BOOTSTRAP] no unsolicited frame; sent load_list_new")
 
         list_deadline = time.time() + float(os.getenv("LIST_BOOTSTRAP_WAIT", "0.5"))
@@ -2263,12 +2319,18 @@ class TalkinAdminBot:
             elif kind == "oversize":
                 self.log("[WS_DROP_OVERSIZE_INBOUND] dropped during room-list bootstrap:", message)
             elif kind == "close":
+                if isinstance(message, dict) and str(message.get("reason") or "").strip().casefold() == "update":
+                    self.log(
+                        "[SERVER-UPDATE] WebSocket close reason=update during room-list bootstrap;",
+                        "check AuthRequest/device profile and b-header mode",
+                        f"(@{WS_B_FLAG})",
+                    )
                 raise ConnectionError(f"WebSocket closed during room-list bootstrap: {message}")
             elif kind in ("ping", "pong"):
                 continue
 
     def run_once(self):
-        # Keep authentication and the b-header identical to the working bot.
+        # Use the supplied TalkinChat 6.1.2 auth/device profile and configurable b-header.
         self.authenticate()
         headers = self.ws_headers()
         ports = [self.auth_server] if self.auth_server else ([DEFAULT_PORT] if DEFAULT_PORT else ["5333"])
@@ -2285,8 +2347,8 @@ class TalkinAdminBot:
                         self._start_heartbeat()
                         self.log("[WS] connected", url)
 
-                        # Important: do not send load_list_new or room_join
-                        # until the initial server frame has been processed.
+                        # Wait for the initial server frame before requesting
+                        # room data or joining configured rooms.
                         self._bootstrap_after_connect()
                         self.join_configured_rooms()
 
@@ -2298,6 +2360,12 @@ class TalkinAdminBot:
                             if kind == "binary":
                                 self.process(msg)
                             elif kind == "close":
+                                if isinstance(msg, dict) and str(msg.get("reason") or "").strip().casefold() == "update":
+                                    self.log(
+                                        "[SERVER-UPDATE] WebSocket close reason=update;",
+                                        "check AuthRequest/device profile and b-header mode",
+                                        f"(@{WS_B_FLAG})",
+                                    )
                                 raise ConnectionError(f"WebSocket closed: {msg}")
                             elif kind == "oversize":
                                 self.log("[WS] dropped oversized inbound packet", msg)
